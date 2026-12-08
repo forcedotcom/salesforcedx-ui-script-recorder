@@ -9,10 +9,11 @@ For full license text, see LICENSE.txt file in the repo root or http://www.apach
 export function getImportsAndDeclarations() {
   return `
 import { test, expect } from '@playwright/test';
-import { execFile } from 'child_process';
+import { execFile, exec } from 'child_process';
 import { promisify } from 'util';
 
 const execFileAsync = promisify(execFile);
+const execAsync = promisify(exec);
 
 // --- Config provider (do not edit) ---
 const config = {
@@ -52,9 +53,16 @@ async function loginViaSalesforceCliOrg(page) {
 
       let stdout;
       try {
-            ({ stdout } = await execFileAsync('sf', ['org', 'open', '-o', org, '--url-only']));
+            ({ stdout } = await runSf(['org', 'open', '-o', org, '--url-only']));
       } catch (err) {
-            if (err.code === 'ENOENT') {
+            // Through cmd.exe (Windows) a missing "sf" isn't ENOENT: it's cmd's
+            // own error on stderr plus a non-zero exit. Match that message for
+            // "sf" specifically, so real sf failures such as "org not found"
+            // aren't reported as a missing CLI.
+            const notFound = err.code === 'ENOENT'
+                  || (process.platform === 'win32'
+                        && (err.code === 9009 || /'sf' is not recognized as an internal or external command/i.test(err.stderr || '')));
+            if (notFound) {
                   throw new Error('Salesforce CLI ("sf") not found on PATH. Install it and run "sf org login web" to authenticate, then try again.');
             }
             throw err;
@@ -65,6 +73,29 @@ async function loginViaSalesforceCliOrg(page) {
             throw new Error(\`"sf org open -o \${org} --url-only" did not return a URL. Run "sf org login web -o \${org}" and try again.\`);
       }
       await page.goto(url);
+}
+
+// On Windows the Salesforce CLI is a .cmd shim, which Node can only launch
+// through cmd.exe (plain execFile('sf') fails with ENOENT), so each argument is
+// quoted here first. Fails closed on what can't be quoted reliably for cmd.exe:
+// a double quote, % and ! (expanded even inside quotes) and control characters.
+function quoteWindowsArg(arg) {
+      if (/["%!\\x00-\\x1f]/.test(arg)) {
+            throw new Error('Unsupported character in Salesforce CLI argument: ' + JSON.stringify(arg));
+      }
+      if (/^[\\w.:@/+-]+$/.test(arg)) return arg;
+      return '"' + arg.replace(/\\\\+$/, (m) => m + m) + '"';
+}
+
+async function runSf(args) {
+      if (process.platform !== 'win32') return execFileAsync('sf', args);
+      // One pre-quoted command string through exec(), not execFile(..., { shell: true }),
+      // which Node 24 flags with a DEP0190 deprecation warning.
+      return execAsync(['sf', ...args.map(quoteWindowsArg)].join(' '), {
+            windowsHide: true,
+            // Don't let a stray sf.cmd in the working directory shadow the real CLI.
+            env: { ...process.env, NoDefaultCurrentDirectoryInExePath: '1' },
+      });
 }
 
 // "sf org open --url-only" no longer includes the URL in its --json result
