@@ -44,3 +44,28 @@ jobs:
           name: coverage-report
           path: coverage/
           retention-days: 14
+
+  # On Windows the Salesforce CLI is a .cmd shim that Node can only launch through
+  # cmd.exe, so the code that runs `sf` has Windows-only behaviour (quoting,
+  # not-found detection, killing the process tree). Run just those tests on a
+  # real Windows runner; the full suite and the coverage gate stay on Linux.
+  test-windows-sf-cli:
+    name: Salesforce CLI launcher (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 'lts/*'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run Salesforce CLI tests
+        run: npx jest --ci --coverage=false recorder-cli/test/sf-cli recorder-cli/test/converter/scriptHandlers/Header vscode-extension/test/sf-cli
