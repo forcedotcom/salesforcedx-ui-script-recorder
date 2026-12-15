@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     # Requires manual approval before any build/publish steps run.
     # Configure this environment under Settings > Environments and add
-    # required reviewers, plus the VSCE_PERSONAL_ACCESS_TOKEN secret.
+    # required reviewers.
     environment: publish
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
@@ -82,6 +82,11 @@ jobs:
     name: Publish to VS Marketplace
     needs: [build-vsix, validate-release]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # vsce exchanges this job's OIDC token for a short-lived Marketplace publish token
+      # (--oidc below) -- no PAT stored.
+      id-token: write
     steps:
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -126,7 +131,6 @@ jobs:
       - name: Publish
         id: publish
         env:
-          VSCE_PAT: ${{ secrets.VSCE_PERSONAL_ACCESS_TOKEN }}
           VSIX_FILE: ${{ steps.validate.outputs.vsix_file }}
           PRE_RELEASE: ${{ needs.validate-release.outputs.pre_release }}
           DRY_RUN: ${{ needs.validate-release.outputs.dry_run }}
@@ -136,9 +140,9 @@ jobs:
             PRE_RELEASE_FLAG="--pre-release"
           fi
           if [ "$DRY_RUN" = "true" ]; then
-            echo "[dry-run] npx --yes @vscode/vsce publish --packagePath $VSIX_FILE --pat *** $PRE_RELEASE_FLAG"
+            echo "[dry-run] npx --yes @vscode/vsce publish --packagePath $VSIX_FILE --oidc $PRE_RELEASE_FLAG"
           else
-            ARGS=(--packagePath "$VSIX_FILE" --pat "$VSCE_PAT")
+            ARGS=(--packagePath "$VSIX_FILE" --oidc)
             if [ -n "$PRE_RELEASE_FLAG" ]; then
               ARGS+=("$PRE_RELEASE_FLAG")
             fi
