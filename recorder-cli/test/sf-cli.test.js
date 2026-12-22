@@ -1,13 +1,22 @@
-jest.mock('child_process', () => ({ execFile: jest.fn() }))
+jest.mock('child_process', () => ({ execFile: jest.fn(), exec: jest.fn() }))
 
-import { execFile } from 'child_process'
-import { listOrgs, getFrontdoorUrl, sanitizeFrontdoor } from '../src/sf-cli.js'
+import { execFile, exec } from 'child_process'
+import { listOrgs, getFrontdoorUrl, sanitizeFrontdoor, quoteWindowsArg } from '../src/sf-cli.js'
 
 function respondWith(stdout, { err = null, stderr = '' } = {}) {
   execFile.mockImplementation((cmd, args, opts, cb) => {
     cb(err, stdout, stderr)
   })
 }
+
+// The wrapper branches on process.platform, so each test pins the platform it
+// means to exercise instead of inheriting whichever OS runs the suite.
+const realPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
+function setPlatform(value) {
+  Object.defineProperty(process, 'platform', { value })
+}
+beforeEach(() => setPlatform('linux'))
+afterEach(() => Object.defineProperty(process, 'platform', realPlatform))
 
 describe('sf-cli', () => {
   afterEach(() => {
@@ -50,6 +59,15 @@ describe('sf-cli', () => {
       respondWith('', { err: Object.assign(new Error('not found'), { code: 'ENOENT' }) })
 
       await expect(listOrgs()).rejects.toThrow(/Salesforce CLI \("sf"\) not found on PATH/)
+    })
+
+    it('does not read cmd.exe wording as "sf not found" off Windows', async () => {
+      respondWith('', {
+        err: Object.assign(new Error('boom'), { code: 1 }),
+        stderr: "'sf' is not recognized as an internal or external command"
+      })
+
+      await expect(listOrgs()).rejects.toThrow(/Failed to parse output.*boom/)
     })
 
     it('rejects with the CLI-provided message when the JSON payload reports a failure status', async () => {
@@ -103,6 +121,7 @@ describe('sf-cli', () => {
       expect(url).toBe('https://org.my.salesforce.com/secur/frontdoor.jsp?sid=TOKEN')
       const [, args] = execFile.mock.calls[0]
       expect(args).toEqual(['org', 'open', '-o', 'myOrgAlias', '--url-only'])
+      expect(exec).not.toHaveBeenCalled() // no shell off Windows
     })
 
     it('includes a --path argument when a landing path is requested', async () => {
@@ -161,6 +180,171 @@ describe('sf-cli', () => {
 
     it('returns the original string unchanged when it is not a valid URL', () => {
       expect(sanitizeFrontdoor('not-a-url')).toBe('not-a-url')
+    })
+  })
+})
+
+describe('quoteWindowsArg', () => {
+  it.each([
+    ['org', 'org'],
+    ['--url-only', '--url-only'],
+    ['user@example.com', 'user@example.com'],
+    ['/lightning/page', '/lightning/page'],
+    ['My Org', '"My Org"'],
+    ['', '""'],
+    ['Prod & QA', '"Prod & QA"'],
+    ['a^b|c<d>e(f)', '"a^b|c<d>e(f)"'],
+    ["o'brien@example.com", '"o\'brien@example.com"'],
+    ['/lightning/o/Account/list?filterName=Recent#top', '"/lightning/o/Account/list?filterName=Recent#top"'],
+    // Backslashes only matter right before the closing quote, where the
+    // program's argv parser would read them as escaping it: those are doubled.
+    ['C:\\keep\\inner', '"C:\\keep\\inner"'],
+    ['dir\\', '"dir\\\\"'],
+    ['C:\\my dir\\', '"C:\\my dir\\\\"'],
+    ['two\\\\', '"two\\\\\\\\"']
+  ])('quotes %j as %s', (arg, expected) => {
+    expect(quoteWindowsArg(arg)).toBe(expected)
+  })
+
+  // cmd.exe expands % (and ! under delayed expansion) even inside quotes, a
+  // double quote ends the quoting, and a CR/LF ends the command — none of these
+  // can be quoted reliably, so they are refused instead.
+  it.each([
+    ['a double quote', 'x" & calc & "'],
+    ['a percent sign', '%PATH%'],
+    ['a percent-encoded URL', '/lightning/page?ws=%2Flightning%2Fr'],
+    ['an exclamation mark', 'hello!'],
+    ['a newline', 'a\nb'],
+    ['a carriage return', 'a\rb'],
+    ['a tab', 'a\tb'],
+    ['a NUL', 'a\0b']
+  ])('refuses %s', (_name, arg) => {
+    expect(() => quoteWindowsArg(arg)).toThrow(/Unsupported character/)
+  })
+})
+
+describe('sf-cli on Windows (sf is a .cmd shim)', () => {
+  const frontdoor =
+    'Access org 00Dxx as user a@b.com with the following URL: https://org.my.salesforce.com/secur/frontdoor.jsp?sid=TOKEN\n'
+
+  beforeEach(() => setPlatform('win32'))
+  afterEach(() => {
+    exec.mockReset()
+    execFile.mockReset()
+  })
+
+  function respondWithExec(stdout, { err = null, stderr = '' } = {}) {
+    exec.mockImplementation((command, opts, cb) => cb(err, stdout, stderr))
+  }
+
+  it('runs sf as one pre-quoted command through exec(), so cmd.exe resolves sf.cmd', async () => {
+    respondWithExec(JSON.stringify({ status: 0, result: {} }))
+
+    await listOrgs()
+
+    expect(execFile).not.toHaveBeenCalled()
+    const [command, options] = exec.mock.calls[0]
+    expect(command).toBe('sf org list --json')
+    // exec() supplies the shell itself; execFile(..., args, { shell: true }) would
+    // instead trip Node 24's DEP0190 warning (and escapes nothing either).
+    expect(options.shell).toBeUndefined()
+    expect(options.windowsHide).toBe(true)
+    expect(options.maxBuffer).toBe(10 * 1024 * 1024)
+  })
+
+  it("keeps cmd.exe from looking in the working directory first, without changing this process's own env", async () => {
+    respondWithExec(JSON.stringify({ status: 0, result: {} }))
+    // Start without it: some environments already export it, which would make
+    // this pass even if the wrapper never set it.
+    const saved = process.env.NoDefaultCurrentDirectoryInExePath
+    delete process.env.NoDefaultCurrentDirectoryInExePath
+    try {
+      await listOrgs()
+
+      expect(exec.mock.calls[0][1].env.NoDefaultCurrentDirectoryInExePath).toBe('1')
+      expect(process.env.NoDefaultCurrentDirectoryInExePath).toBeUndefined()
+    } finally {
+      if (saved !== undefined) process.env.NoDefaultCurrentDirectoryInExePath = saved
+    }
+  })
+
+  it('quotes aliases and landing paths that need it, and leaves plain ones alone', async () => {
+    respondWithExec(frontdoor)
+
+    await getFrontdoorUrl('myOrgAlias')
+    await getFrontdoorUrl('My Org')
+    await getFrontdoorUrl('a@b.com', { path: '/lightning/o/Account/list?filterName=Recent&x=1#top' })
+
+    expect(exec.mock.calls[0][0]).toBe('sf org open -o myOrgAlias --url-only')
+    expect(exec.mock.calls[1][0]).toBe('sf org open -o "My Org" --url-only')
+    expect(exec.mock.calls[2][0]).toBe(
+      'sf org open -o a@b.com --url-only --path "/lightning/o/Account/list?filterName=Recent&x=1#top"'
+    )
+  })
+
+  it.each([
+    ['a double quote', { alias: 'a" & calc & "' }],
+    ['a percent sign', { alias: '%USERNAME%' }],
+    ['an exclamation mark', { alias: 'org!' }],
+    ['a line break', { alias: 'org\ncalc' }],
+    ['a percent-encoded landing path', { alias: 'myOrg', path: '/lightning/page?ws=%2Flightning%2Fr' }]
+  ])('refuses %s rather than handing it to cmd.exe', async (_name, { alias, path }) => {
+    await expect(getFrontdoorUrl(alias, path ? { path } : {})).rejects.toThrow(/Unsupported character/)
+    expect(exec).not.toHaveBeenCalled()
+  })
+
+  describe('detecting a missing CLI', () => {
+    it("reports sf not found when cmd.exe says 'sf' is not recognized", async () => {
+      respondWithExec('', {
+        err: Object.assign(new Error('Command failed: sf org list --json'), { code: 1 }),
+        stderr: "'sf' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n"
+      })
+
+      await expect(listOrgs()).rejects.toThrow(/Salesforce CLI \("sf"\) not found on PATH/)
+      await expect(getFrontdoorUrl('myOrg')).rejects.toThrow(/Salesforce CLI \("sf"\) not found on PATH/)
+    })
+
+    it('reports sf not found on exit code 9009, which does not depend on the Windows language', async () => {
+      respondWithExec('', {
+        err: Object.assign(new Error('Command failed'), { code: 9009 }),
+        stderr: 'Der Befehl "sf" ist entweder falsch geschrieben ...'
+      })
+
+      await expect(listOrgs()).rejects.toThrow(/Salesforce CLI \("sf"\) not found on PATH/)
+    })
+
+    it("does not mistake sf's own failure for a missing CLI", async () => {
+      // sf ran and said "not found" itself: the install hint would be wrong.
+      respondWithExec(JSON.stringify({ status: 1, message: 'Org not found' }), {
+        err: Object.assign(new Error('Command failed'), { code: 1 }),
+        stderr: 'Error: Org not found'
+      })
+      await expect(listOrgs()).rejects.toThrow('Org not found')
+
+      respondWithExec('', {
+        err: Object.assign(new Error('Command failed'), { code: 1 }),
+        stderr: 'Error: Org not found'
+      })
+      await expect(getFrontdoorUrl('nope')).rejects.toThrow(/did not return a URL/)
+    })
+
+    it("does not mistake another command's cmd.exe error for a missing CLI", async () => {
+      // e.g. the sf.cmd shim failing to find node: cmd's wording, but not about "sf".
+      respondWithExec('', {
+        err: Object.assign(new Error('Command failed'), { code: 1 }),
+        stderr: "'node' is not recognized as an internal or external command"
+      })
+
+      await expect(listOrgs()).rejects.toThrow(/Failed to parse output/)
+    })
+
+    it('falls back to the generic parse error on a localized cmd.exe message (documented limitation)', async () => {
+      respondWithExec('', {
+        err: Object.assign(new Error('Command failed'), { code: 1 }),
+        stderr: 'Der Befehl "sf" ist entweder falsch geschrieben oder konnte nicht gefunden werden.'
+      })
+
+      await expect(listOrgs()).rejects.toThrow(/Failed to parse output/)
     })
   })
 })

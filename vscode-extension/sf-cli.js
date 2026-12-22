@@ -16,12 +16,91 @@ For full license text, see LICENSE.txt file in the repo root or http://www.apach
  * passes through the extension.
  */
 
-const { execFile } = require('child_process');
+const { execFile, exec } = require('child_process');
 const { getExtendedPath } = require('./resolve-node');
 
 const SF_NOT_FOUND_MESSAGE =
   'Salesforce CLI ("sf") not found on PATH. Install it from https://developer.salesforce.com/tools/salesforcecli ' +
-  'and run "sf org login web" to authenticate an org, then try again.';
+  'and run "sf org login web" to authenticate an org, then try again. ' +
+  'If you just installed the CLI or changed PATH, fully quit and reopen VS Code so it picks up the new PATH.';
+
+/**
+ * On Windows the Salesforce CLI is installed as `sf.cmd` (a batch shim). Node
+ * can't launch a .cmd/.bat without a shell: `execFile('sf')` fails with ENOENT
+ * because libuv only tries `.com`/`.exe` (it ignores PATHEXT), even though `sf`
+ * works fine in a terminal. So on Windows we go through cmd.exe, which means
+ * quoting each argument ourselves — Node just joins shell-mode arguments with
+ * spaces. Args are only ever fixed flags plus an org username/alias/URL.
+ *
+ * Fails closed on what can't be quoted reliably for cmd.exe: `"` (ends the
+ * quoting), `%` and `!` (expanded even inside quotes) and control characters
+ * (CR/LF end the command).
+ */
+function quoteWindowsArg(arg) {
+  const str = String(arg);
+  if (/["%!\x00-\x1f]/.test(str)) {
+    throw new Error(`Unsupported character in Salesforce CLI argument: ${JSON.stringify(str)}`);
+  }
+  if (/^[\w.:@/+-]+$/.test(str)) return str;
+  // Double quotes also neutralise cmd.exe's & | < > ^ ( ). Backslashes right
+  // before the closing quote are doubled so the program's argv parser doesn't
+  // read them as escaping it.
+  return `"${str.replace(/\\+$/, (m) => m + m)}"`;
+}
+
+/**
+ * Run `sf` with `args`, with the same (err, stdout, stderr) callback contract as
+ * execFile. Returns the ChildProcess.
+ */
+function runSf(args, options, callback) {
+  if (process.platform !== 'win32') {
+    return execFile('sf', args, options, callback);
+  }
+  // One pre-quoted command string through exec(), not execFile(…, args,
+  // { shell: true }): that form escapes nothing either, and Node 24 flags it
+  // with a DEP0190 deprecation warning.
+  const command = ['sf', ...args.map(quoteWindowsArg)].join(' ');
+  return exec(
+    command,
+    {
+      ...options,
+      windowsHide: true,
+      // cmd.exe searches the current directory before PATH (for .bat/.cmd too);
+      // don't let a stray sf.cmd in the working directory shadow the real CLI.
+      env: { ...(options.env || process.env), NoDefaultCurrentDirectoryInExePath: '1' },
+    },
+    callback
+  );
+}
+
+/**
+ * Stop a process started by runSf. On Windows that process is cmd.exe, and
+ * killing only it would leave the real `sf` (node) process running — still
+ * holding the OAuth redirect port and the output pipes, so the callback would
+ * never fire — so take down the whole tree.
+ */
+function killProcessTree(child) {
+  if (process.platform === 'win32' && child.pid) {
+    execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, (err) => {
+      if (err) child.kill();
+    });
+    return;
+  }
+  child.kill();
+}
+
+/** True if the failure means the `sf` executable couldn't be found. */
+function isSfNotFound(err, stderr) {
+  if (!err) return false;
+  if (err.code === 'ENOENT') return true;
+  // Via cmd.exe a missing `sf` isn't ENOENT: it's cmd's own error on stderr plus
+  // a non-zero exit. Match that message for `sf` specifically — a broader
+  // "not found" match would also swallow real sf failures such as "org not
+  // found". (The text is English-only; other locales fall through to the
+  // generic parse-failure message, which still includes cmd's own wording.)
+  return process.platform === 'win32'
+    && (err.code === 9009 || /'sf' is not recognized as an internal or external command/i.test(stderr || ''));
+}
 
 /**
  * List orgs the Salesforce CLI is currently authenticated to.
@@ -29,12 +108,11 @@ const SF_NOT_FOUND_MESSAGE =
  */
 function listSalesforceCliOrgs() {
   return new Promise((resolve, reject) => {
-    execFile(
-      'sf',
+    runSf(
       ['org', 'list', '--json'],
       { maxBuffer: 10 * 1024 * 1024, env: { ...process.env, PATH: getExtendedPath() } },
       (err, stdout, stderr) => {
-        if (err && err.code === 'ENOENT') {
+        if (isSfNotFound(err, stderr)) {
           reject(new Error(SF_NOT_FOUND_MESSAGE));
           return;
         }
@@ -93,8 +171,7 @@ function loginToNewOrgViaCli(cancellationToken, options = {}) {
     }
     args.push('--json');
 
-    const child = execFile(
-      'sf',
+    const child = runSf(
       args,
       { maxBuffer: 10 * 1024 * 1024, env: { ...process.env, PATH: getExtendedPath() } },
       (err, stdout, stderr) => {
@@ -109,7 +186,7 @@ function loginToNewOrgViaCli(cancellationToken, options = {}) {
           return;
         }
 
-        if (err && err.code === 'ENOENT') {
+        if (isSfNotFound(err, stderr)) {
           reject(new Error(SF_NOT_FOUND_MESSAGE));
           return;
         }
@@ -138,7 +215,7 @@ function loginToNewOrgViaCli(cancellationToken, options = {}) {
     if (cancellationToken) {
       cancellationToken.onCancellationRequested(() => {
         cancelled = true;
-        child.kill();
+        killProcessTree(child);
       });
     }
   });
@@ -165,4 +242,4 @@ function extractJson(text) {
   return null;
 }
 
-module.exports = { listSalesforceCliOrgs, loginToNewOrgViaCli };
+module.exports = { listSalesforceCliOrgs, loginToNewOrgViaCli, quoteWindowsArg };

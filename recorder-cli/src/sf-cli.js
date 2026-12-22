@@ -19,24 +19,86 @@ For full license text, see LICENSE.txt file in the repo root or http://www.apach
  * the destination needs to be recorded or printed.
  */
 
-import { execFile } from 'child_process'
+import { execFile, exec } from 'child_process'
 
 const SF_NOT_FOUND_MESSAGE =
   'Salesforce CLI ("sf") not found on PATH. Install it from https://developer.salesforce.com/tools/salesforcecli ' +
   'and run "sf org login web" to authenticate an org, then try again.'
 
 /**
+ * On Windows the Salesforce CLI is installed as `sf.cmd` (a batch shim). Node
+ * can't launch a .cmd/.bat without a shell: `execFile('sf')` fails with ENOENT
+ * because libuv only tries `.com`/`.exe` (it ignores PATHEXT), even though `sf`
+ * works fine in a terminal. So on Windows we go through cmd.exe, which means
+ * quoting each argument ourselves — Node just joins shell-mode arguments with
+ * spaces. Args are only ever fixed flags plus an org username/alias/path.
+ *
+ * Fails closed on what can't be quoted reliably for cmd.exe: `"` (ends the
+ * quoting), `%` and `!` (expanded even inside quotes) and control characters
+ * (CR/LF end the command).
+ */
+export function quoteWindowsArg(arg) {
+  const str = String(arg)
+  if (/["%!\x00-\x1f]/.test(str)) {
+    throw new Error(`Unsupported character in Salesforce CLI argument: ${JSON.stringify(str)}`)
+  }
+  if (/^[\w.:@/+-]+$/.test(str)) return str
+  // Double quotes also neutralise cmd.exe's & | < > ^ ( ). Backslashes right
+  // before the closing quote are doubled so the program's argv parser doesn't
+  // read them as escaping it.
+  return `"${str.replace(/\\+$/, (m) => m + m)}"`
+}
+
+/**
+ * Run `sf` with `args`, with the same (err, stdout, stderr) callback contract as
+ * execFile.
+ */
+function runSf(args, options, callback) {
+  if (process.platform !== 'win32') {
+    return execFile('sf', args, options, callback)
+  }
+  // One pre-quoted command string through exec(), not execFile(…, args,
+  // { shell: true }): that form escapes nothing either, and Node 24 flags it
+  // with a DEP0190 deprecation warning.
+  const command = ['sf', ...args.map(quoteWindowsArg)].join(' ')
+  return exec(
+    command,
+    {
+      ...options,
+      windowsHide: true,
+      // cmd.exe searches the current directory before PATH (for .bat/.cmd too);
+      // don't let a stray sf.cmd in the working directory shadow the real CLI.
+      env: { ...(options.env || process.env), NoDefaultCurrentDirectoryInExePath: '1' }
+    },
+    callback
+  )
+}
+
+/** True if the failure means the `sf` executable couldn't be found. */
+function isSfNotFound(err, stderr) {
+  if (!err) return false
+  if (err.code === 'ENOENT') return true
+  // Via cmd.exe a missing `sf` isn't ENOENT: it's cmd's own error on stderr plus
+  // a non-zero exit. Match that message for `sf` specifically — a broader
+  // "not found" match would also swallow real sf failures such as "org not
+  // found". (The text is English-only; other locales fall through to the
+  // generic parse-failure message, which still includes cmd's own wording.)
+  return process.platform === 'win32'
+    && (err.code === 9009 || /'sf' is not recognized as an internal or external command/i.test(stderr || ''))
+}
+
+/**
  * Run an `sf` subcommand and parse its `--json` output.
- * Always invoked as execFile with an argument array (never a shell string)
- * so org names/aliases can't be interpreted as shell syntax.
+ * Invoked with an argument array (never an interpolated shell string); on
+ * Windows, where `sf` is a .cmd shim, args are strictly quoted first.
  *
  * @param {string[]} args - CLI arguments, e.g. ['org', 'list', '--json']
  * @returns {Promise<any>} the parsed `result` field of the CLI's JSON output
  */
 function runSfJson(args) {
   return new Promise((resolve, reject) => {
-    execFile('sf', [...args, '--json'], { maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err && err.code === 'ENOENT') {
+    runSf([...args, '--json'], { maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (isSfNotFound(err, stderr)) {
         reject(new Error(SF_NOT_FOUND_MESSAGE))
         return
       }
@@ -137,8 +199,8 @@ export async function getFrontdoorUrl(orgUsernameOrAlias, options = {}) {
   // session credential — it's only printed in the plain-text output, so
   // this reads stdout directly rather than going through runSfJson.
   const stdout = await new Promise((resolve, reject) => {
-    execFile('sf', args, { maxBuffer: 10 * 1024 * 1024 }, (err, out) => {
-      if (err && err.code === 'ENOENT') {
+    runSf(args, { maxBuffer: 10 * 1024 * 1024 }, (err, out, stderr) => {
+      if (isSfNotFound(err, stderr)) {
         reject(new Error(SF_NOT_FOUND_MESSAGE))
         return
       }
